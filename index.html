@@ -65,7 +65,10 @@
     body{background:#fff}
     header,main{display:none!important}
     html,body{width:auto;margin:0;padding:0}
-    #print{display:block;width:17.5cm;font-family:"Arial Nova",Arial,Helvetica,sans-serif;font-size:11pt;color:#000;line-height:1.3}
+    #print{display:block}
+  }
+  body.pdfmode #print{display:block;position:absolute;left:-30000px;top:0;background:#fff}
+    #print{width:17.5cm;font-family:"Arial Nova",Arial,Helvetica,sans-serif;font-size:11pt;color:#000;line-height:1.3}
     #print table{width:auto}
     #print td,#print th{border:0;padding:0;background:none;font-size:inherit}
     #print .pg{break-after:page;page-break-after:always}
@@ -115,7 +118,6 @@
     #print .pfoto{display:grid;grid-template-columns:1fr 1fr;gap:12px}
     #print .pfoto div{break-inside:avoid;text-align:center;font-size:10pt}
     #print .pfoto img{width:100%;height:7.5cm;object-fit:contain;border:1px solid #999}
-  }
 </style>
 </head>
 <body>
@@ -445,14 +447,23 @@ async function kirim(){
         upFoto.push(r);
       } catch(e){ gagal.push('Foto ' + (i+1)); }
     }
-    if (up.length || fotos.length) await run('finalizeRecord', res.id, up, upFoto);
+    p.fotos = fotos.map(x => ({url: x.url, cap: x.cap}));
+    let pdfOk = false;
+    try {
+      setStatus('Membuat laporan PDF…'); setBar(97);
+      const b64 = await buatPdf(p);
+      const nm = 'Laporan Monev PJS - ' + p.identitas.sekolah.replace(/[\\/:*?"<>|]/g,'') + '.pdf';
+      up.push(await run('uploadFile', res.folderId, '[LAPORAN]', nm, 'application/pdf', b64));
+      pdfOk = true;
+    } catch(e){ gagal.push('Laporan PDF (' + (e && e.message || e) + ')'); }
+    await run('finalizeRecord', res.id, up, upFoto);
     setBar(100);
     p.fotos = fotos.map(x => ({url: x.url, cap: x.cap}));
     window.__last = p;
     $('f').style.display='none';
     $('done').style.display='block';
     $('done').innerHTML = `<div class="ok"><b>Terkirim.</b> ID monev: <b>${esc(res.id)}</b><br>
-      Sekolah: ${esc(p.identitas.sekolah)} · ${up.length} file lampiran dan ${upFoto.length} foto kegiatan terunggah.
+      Sekolah: ${esc(p.identitas.sekolah)} · ${up.length} file (termasuk tanda tangan${pdfOk ? ' &amp; laporan PDF' : ''}) dan ${upFoto.length} foto kegiatan tersimpan di Drive.
       ${gagal.length ? `<br><span class="err">Gagal diunggah: ${gagal.map(esc).join(', ')}</span>` : ''}</div>
       <div class="actions"><button type="button" class="primary" onclick="cetak(window.__last)">Cetak / Simpan PDF Laporan</button>
       <span class="hint" style="margin:0">Pilih kertas <b>A4</b>, skala <b>100%</b>, centang <b>Grafik latar belakang</b>.</span>
@@ -472,7 +483,7 @@ const BARIS_CETAK = ['Jumlah Penerima','Jumlah yang menolak/ Mengundurkan diri',
 const JUDUL_CETAK = {B:'DATA PENERIMA PROGRAM JABAR SAKOLA (PJS) SSK-BTT', C:'DATA PENERIMA PROGRAM JABAR SAKOLA (PJS) SSK-NON BTT',
   D:'DATA PENERIMA PROGRAM JABAR SAKOLA (PJS) OPERSIONAL', E:'DATA PENERIMA PROGRAM JABAR SAKOLA (PJS) PERSONAL'};
 const NAMA_LAMP = {B:'SSK BTT', C:'SSK Non BTT', D:'Operasional', E:'Personal'};
-function cetak(p){
+function buildPrint(p){
   p = p || Object.assign(collect(), {fotos: fotos.map(x => ({url: x.url, cap: x.cap}))});
   const a = p.identitas;
   const tgl = a.tanggal ? new Date(a.tanggal+'T00:00').toLocaleDateString('id-ID',{day:'numeric',month:'long',year:'numeric'}) : '';
@@ -562,8 +573,57 @@ function cetak(p){
     </div>` + foto;
 
   const imgs = [...$('print').querySelectorAll('img')];
-  Promise.all(imgs.map(im => im.complete ? 1 : new Promise(r => { im.onload = im.onerror = r; })))
-    .then(() => window.print());
+  return Promise.all(imgs.map(im => im.complete ? 1 : new Promise(r => { im.onload = im.onerror = r; })));
+}
+function cetak(p){ return buildPrint(p).then(() => window.print()); }
+
+/* ---------- PDF otomatis (disimpan ke Drive bersama data) ---------- */
+function loadScript(src){
+  return new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => no(new Error('Gagal memuat ' + src)); document.head.appendChild(s); });
+}
+async function libPdf(){
+  if (!window.html2canvas) await loadScript('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js');
+  if (!window.jspdf) await loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
+}
+/** Membuat PDF laporan format instrumen (A4; lampiran mendatar), hasil base64 */
+async function buatPdf(p){
+  await libPdf();
+  await buildPrint(p);
+  document.body.classList.add('pdfmode');
+  try {
+    const { jsPDF } = window.jspdf;
+    const CM = 37.7953;                      // px per cm (96 dpi)
+    let pdf = null;
+    for (const pg of $('print').querySelectorAll('.pg')){
+      const land = pg.classList.contains('land');
+      const W = land ? 29.7 : 21, H = land ? 21 : 29.7;
+      const m = land ? {l:1.5,t:1.5,r:1.5,b:1.5} : {l:1.5,t:1.5,r:2,b:1.5};
+      const cw = W - m.l - m.r, ch = H - m.t - m.b;        // area isi (cm)
+      const scale = 2;
+      const cv = await html2canvas(pg, {scale, backgroundColor:'#ffffff', useCORS:true, logging:false});
+      const pxPerCm = cv.width / (pg.offsetWidth / CM);    // piksel kanvas per cm
+      const pageH = ch * pxPerCm;
+      // titik potong aman: awal tiap bagian (.sec) supaya tabel/kotak tidak terpotong
+      const top0 = pg.getBoundingClientRect().top;
+      const cuts = [...pg.querySelectorAll('.sec')].map(e => (e.getBoundingClientRect().top - top0) * scale).filter(y => y > 0);
+      let y = 0;
+      while (y < cv.height - 2){
+        let end = Math.min(cv.height, y + pageH);
+        if (end < cv.height){ const ok = cuts.filter(c => c > y + 40 && c <= end); if (ok.length) end = Math.max(...ok); }
+        const sl = document.createElement('canvas'); sl.width = cv.width; sl.height = Math.ceil(end - y);
+        const cx = sl.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0,0,sl.width,sl.height);
+        cx.drawImage(cv, 0, y, cv.width, sl.height, 0, 0, sl.width, sl.height);
+        if (!pdf) pdf = new jsPDF({unit:'cm', format:'a4', orientation: land ? 'landscape' : 'portrait', compress:true});
+        else pdf.addPage('a4', land ? 'landscape' : 'portrait');
+        const wcm = Math.min(cw, cv.width / pxPerCm);
+        pdf.addImage(sl.toDataURL('image/jpeg', 0.88), 'JPEG', m.l, m.t, wcm, sl.height / pxPerCm);
+        y = end;
+      }
+    }
+    return pdf.output('datauristring').split(',')[1];
+  } finally {
+    document.body.classList.remove('pdfmode');
+  }
 }
 </script>
 </body>
